@@ -25,7 +25,7 @@ def test_initial_pages_are_lightweight_and_backtest_still_runs(tmp_path):
         sys.meta_path.insert(0, blocker)
         app = AppTest.from_file('app.py').run()
         assert not app.exception
-        assert any('2026.10.21.1' in item.value for item in app.caption)
+        assert any('2026.12.26.1' in item.value for item in app.caption)
         app.radio[0].set_value('自选信号').run()
         assert not app.exception
         target = next(item for item in app.expander if '001283' in item.label)
@@ -53,6 +53,12 @@ def test_initial_pages_are_lightweight_and_backtest_still_runs(tmp_path):
         next(button for button in app.button if button.label == '运行回测').click().run()
         assert not app.exception
         assert len(app.metric) == 7
+        trades = next(frame.value for frame in app.dataframe if '买入价' in frame.value)
+        daily = next(frame.value for frame in app.dataframe if '模拟成交价' in frame.value)
+        fills = daily.dropna(subset=['模拟成交价'])
+        assert len(fills) == 1
+        assert trades.iloc[0]['买入价'] == fills.iloc[0]['开盘'] == fills.iloc[0]['模拟成交价']
+        assert pd.isna(trades.iloc[0]['卖出价'])
     """)
     result = subprocess.run(
         [sys.executable, '-c', script, str(tmp_path / 'watchlist.db')],

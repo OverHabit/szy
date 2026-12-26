@@ -10,7 +10,7 @@ STRATEGIES = {
         "name": "双均线趋势",
         "description": """
 **交易规则**：短期均线高于长期均线时发出持有信号，反之离场。信号在收盘后生成，
-下一交易日开始计入收益。
+按下一根日线的开盘价模拟成交。
 
 **适用环境**：趋势清晰、持续上涨或下跌的市场。
 
@@ -21,7 +21,7 @@ STRATEGIES = {
         "name": "放量突破",
         "description": """
 **交易规则**：收盘价突破过去 N 日收盘高点，且当日成交量至少为过去平均成交量的指定倍数时，
-发出买入信号；收盘价跌破退出均线时离场。信号在收盘后生成，下一交易日开始计入收益。
+发出买入信号；收盘价跌破退出均线时离场。信号在收盘后生成，按下一根日线的开盘价模拟成交。
 
 **适用环境**：价格突破整理区间且资金参与度提高的行情。
 
@@ -33,7 +33,7 @@ STRATEGIES = {
 
 METRIC_HELP = {
     "策略收益": "策略在整个回测区间的累计收益，已扣除设置的买卖费用。",
-    "买入持有": "在回测首日买入并持有到最后一日的累计收益，用作策略基准；当前未扣除交易费用。",
+    "买入持有": "在回测首日收盘买入并持有到最后一日的累计收益，用作策略基准；当前未扣除交易费用。",
     "年化收益": "将策略累计收益按每年约 252 个交易日折算的复合年化收益，便于比较不同长度的回测区间。",
     "最大回撤": "策略净值从任一历史高点到随后低点的最大跌幅。数值越接近 0，历史回撤越小。",
     "夏普比率": "策略日收益的年化风险调整收益指标；当前以 0 为无风险收益率假设。数值越高通常表示单位波动获得的收益越多。",
@@ -96,7 +96,7 @@ st.markdown(
 
 with st.sidebar:
     page = st.radio("功能", ["单股回测", "自选信号"], horizontal=True)
-    st.caption("版本 2026.10.21.1")
+    st.caption("版本 2026.12.26.1")
 
 if page == "自选信号":
     from watchlist_ui import render_watchlist_page
@@ -218,7 +218,7 @@ def build_price_chart(
     fig.add_trace(
         go.Scatter(
             x=buys["date"],
-            y=buys["low"] * 0.98,
+            y=buys["fill_price"],
             mode="markers",
             name="买入",
             marker={"symbol": "triangle-up", "size": 11, "color": "#c84a40"},
@@ -229,7 +229,7 @@ def build_price_chart(
     fig.add_trace(
         go.Scatter(
             x=sells["date"],
-            y=sells["high"] * 1.02,
+            y=sells["fill_price"],
             mode="markers",
             name="卖出",
             marker={"symbol": "triangle-down", "size": 11, "color": "#176b4d"},
@@ -465,7 +465,7 @@ with st.sidebar:
             "- **单边费用**：买入和卖出各计算一次；当前未包含滑点、涨跌停和无法成交的影响。"
         )
     run_clicked = st.button("运行回测", type="primary", width="stretch")
-    st.caption("行情由 AKShare 提供；信号按收盘价计算，下一交易日生效。")
+    st.caption("行情由 AKShare 提供；信号按收盘价计算，下一根日线开盘模拟成交。")
 
 st.title("A股策略实验室")
 st.caption("可选趋势与成交量策略 · AKShare 日线数据 · 仅用于研究与学习")
@@ -517,6 +517,7 @@ if using_stale_cache:
     st.warning(f"在线行情源暂时不可用，当前使用{data_source}。")
 else:
     st.caption(f"行情数据源：{data_source}")
+st.caption("收盘生成信号，下一根日线开盘模拟成交。买卖标记显示模拟成交价，价格沿用所选复权口径。")
 show_metrics(metrics)
 with st.expander("查看回测指标说明"):
     for label in METRIC_HELP:
@@ -551,6 +552,7 @@ with trades_tab:
     if trades.empty:
         st.info("当前参数下没有产生交易。")
     else:
+        st.caption("买卖费用按成交额分别计收。持仓中的收益按最后收盘价估算，未扣卖出费用。")
         shown_trades = trades.copy()
         shown_trades["买入日期"] = shown_trades["买入日期"].dt.strftime("%Y-%m-%d")
         shown_trades["卖出日期"] = shown_trades["卖出日期"].dt.strftime("%Y-%m-%d")
@@ -559,8 +561,8 @@ with trades_tab:
             width="stretch",
             hide_index=True,
             column_config={
-                "买入价": st.column_config.NumberColumn(format="%.2f"),
-                "卖出价": st.column_config.NumberColumn(format="%.2f"),
+                "买入价": st.column_config.NumberColumn(format="%.3f"),
+                "卖出价": st.column_config.NumberColumn(format="%.3f"),
                 "收益率": st.column_config.NumberColumn(format="percent"),
             },
         )
@@ -581,8 +583,8 @@ with data_tab:
                 f"MA{int(exit_window)} 退出线",
             ]
         )
-    columns.extend(["position", "strategy_return", "strategy_equity"])
-    labels.extend(["持仓", "策略日收益", "策略净值"])
+    columns.extend(["signal", "trade", "fill_price", "position", "strategy_return", "strategy_equity"])
+    labels.extend(["收盘目标仓位", "开盘交易（买1/卖-1）", "模拟成交价", "收盘持仓", "策略日收益", "策略净值"])
     daily = result[columns].copy()
     daily.columns = labels
     st.dataframe(daily.iloc[::-1], width="stretch", hide_index=True)
