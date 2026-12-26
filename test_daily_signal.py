@@ -195,8 +195,8 @@ def test_report_separates_confirmed_estimated_and_stale_changes():
     ]
     rows.append(make_result("G", "等待数据", None))
     report = format_report(rows, run_date=day)
-    assert "今日信号变化：A（A）策略买入信号\n" in report
-    assert "预估变化（待确认）：B（B）策略买入信号\n" in report
+    assert "今日信号变化：A（A）策略买入信号〔双均线趋势〕\n" in report
+    assert "预估变化（待确认）：B（B）策略买入信号〔双均线趋势〕\n" in report
     assert "正式日线已确认 1/7" in report
     assert "另有 4 项仅有旧日线" in report
     assert "另有 1 项数据异常" in report

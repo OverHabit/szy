@@ -4,8 +4,11 @@ from datetime import date
 
 import streamlit as st
 
+from research_models import ATR_HELP, MODELS
+
 
 STRATEGIES = {
+    **MODELS,
     "ma_crossover": {
         "name": "双均线趋势",
         "description": """
@@ -96,7 +99,7 @@ st.markdown(
 
 with st.sidebar:
     page = st.radio("功能", ["单股回测", "自选信号"], horizontal=True)
-    st.caption("版本 2026.12.26.1")
+    st.caption("版本 2026.12.26.2")
 
 if page == "自选信号":
     from watchlist_ui import render_watchlist_page
@@ -106,10 +109,10 @@ if page == "自选信号":
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def load_prices(symbol: str, start: date, end: date, adjust: str) -> pd.DataFrame:
+def load_prices(symbol: str, start: date, end: date, adjust: str, instrument: str) -> pd.DataFrame:
     from market_data import fetch_a_share_history
 
-    return fetch_a_share_history(symbol, start, end, adjust)
+    return fetch_a_share_history(symbol, start, end, adjust, instrument_type=instrument)
 
 
 def pct(value: float) -> str:
@@ -170,7 +173,15 @@ def build_price_chart(
         row=1,
         col=1,
     )
-    if strategy_id == "ma_crossover":
+    if strategy_id in MODELS:
+        overlays = {**MODELS[strategy_id]["lines"], "trail": "ATR 跟踪退出线"}
+        for (col, label), color in zip(overlays.items(), ["#315a87", "#d3902f", "#6757a8", "#c84a40"]):
+            fig.add_trace(go.Scatter(
+                x=data.date, y=data[col], name=label, connectgaps=False,
+                line={"color": "#b54034" if col == "trail" else color, "width": 1.5,
+                      "dash": "dot" if col == "trail" else "solid"},
+            ), row=1, col=1)
+    elif strategy_id == "ma_crossover":
         fig.add_trace(
             go.Scatter(
                 x=data["date"],
@@ -364,18 +375,24 @@ with st.sidebar:
     st.subheader("回测参数")
     strategy_id = st.selectbox(
         "策略",
-        options=list(STRATEGIES),
+        options=list(STRATEGIES), index=list(STRATEGIES).index("ma_crossover"),
         format_func=lambda key: STRATEGIES[key]["name"],
         help="选择要回测的交易规则。不同策略使用各自的参数与买卖信号。",
     )
     with st.expander("查看当前策略说明"):
         st.markdown(STRATEGIES[strategy_id]["description"])
-    stock_query = st.text_input(
-        "股票代码或名称",
-        value="贵州茅台",
-        placeholder="例如：600519 或 贵州茅台",
-        help="输入 6 位 A 股代码，或完整股票名称。",
-    )
+    if strategy_id in MODELS:
+        st.caption(STRATEGIES[strategy_id]["description"].split("\n")[0])
+    instrument = st.selectbox("标的类型", ["stock", "etf"], format_func=lambda x: "普通 A 股" if x == "stock" else "ETF")
+    if instrument == "etf":
+        stock_query = st.text_input("ETF 代码", value="510300", max_chars=6)
+    else:
+        stock_query = st.text_input(
+            "股票代码或名称",
+            value="贵州茅台",
+            placeholder="例如：600519 或 贵州茅台",
+            help="输入 6 位 A 股代码，或完整股票名称。",
+        )
     start = st.date_input(
         "开始日期",
         value=date(2022, 1, 1),
@@ -407,6 +424,9 @@ with st.sidebar:
             value=30,
             help="计算长期平均收盘价的交易日数量。必须大于短期均线；数值越大，趋势确认越慢但通常更稳定。",
         )
+    elif strategy_id in MODELS:
+        stop_atr = st.number_input("跟踪退出倍数（ATR）", min_value=0.5, max_value=10.0,
+                                   value=3.0, step=0.5, help=ATR_HELP)
     else:
         breakout_window = st.number_input(
             "突破窗口（日）",
@@ -454,6 +474,8 @@ with st.sidebar:
                 "- **短期均线**：越短越敏感，也越容易受短期波动干扰。\n"
                 "- **长期均线**：必须大于短期均线；越长通常越稳定，但趋势确认更慢。"
             )
+        elif strategy_id in MODELS:
+            st.markdown(ATR_HELP)
         else:
             st.markdown(
                 "- **突破窗口**：越短越敏感，越长越强调中期新高。\n"
@@ -468,7 +490,7 @@ with st.sidebar:
     st.caption("行情由 AKShare 提供；信号按收盘价计算，下一根日线开盘模拟成交。")
 
 st.title("A股策略实验室")
-st.caption("可选趋势与成交量策略 · AKShare 日线数据 · 仅用于研究与学习")
+st.caption("回归动量、超跌修复、波动收缩及两种基础策略 · A 股与 ETF 日线 · 仅用于研究与学习")
 
 if not run_clicked:
     st.info("在左侧调整参数，然后点击“运行回测”。")
@@ -480,13 +502,20 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
 from market_data import resolve_a_share
-from quant_core import BacktestMetrics, run_ma_crossover, run_volume_breakout
+from quant_core import (
+    BacktestMetrics, explain_research_signal, run_ma_crossover, run_research_strategy, run_volume_breakout,
+)
 
 
 try:
     with st.spinner("正在获取行情并计算策略…"):
-        symbol, stock_name = resolve_a_share(stock_query)
-        prices = load_prices(symbol, start, end, adjust)
+        if instrument == "etf":
+            symbol = stock_name = stock_query.strip()
+            if len(symbol) != 6 or not symbol.isdigit():
+                raise ValueError("请填写 6 位 ETF 代码")
+        else:
+            symbol, stock_name = resolve_a_share(stock_query)
+        prices = load_prices(symbol, start, end, adjust, instrument)
         data_source = prices.attrs.get("source", "AKShare")
         using_stale_cache = bool(prices.attrs.get("stale", False))
         if strategy_id == "ma_crossover":
@@ -495,6 +524,10 @@ try:
                 short_window=int(short_window),
                 long_window=int(long_window),
                 fee_bps=float(fee_bps),
+            )
+        elif strategy_id in MODELS:
+            result, metrics, trades = run_research_strategy(
+                prices, strategy_id, stop_atr=float(stop_atr), fee_bps=float(fee_bps)
             )
         else:
             result, metrics, trades = run_volume_breakout(
@@ -518,6 +551,9 @@ if using_stale_cache:
 else:
     st.caption(f"行情数据源：{data_source}")
 st.caption("收盘生成信号，下一根日线开盘模拟成交。买卖标记显示模拟成交价，价格沿用所选复权口径。")
+if strategy_id in MODELS:
+    st.info(f"{result.date.iloc[-1]:%Y-%m-%d} 收盘判断 · {explain_research_signal(strategy_id, result)}")
+    st.caption(f"指标预热 {result.attrs['warmup']} 根日线，预热期策略空仓，买入持有基准从首日收盘开始。")
 show_metrics(metrics)
 with st.expander("查看回测指标说明"):
     for label in METRIC_HELP:
@@ -573,6 +609,11 @@ with data_tab:
     if strategy_id == "ma_crossover":
         columns.extend(["ma_short", "ma_long"])
         labels.extend([f"MA{int(short_window)}", f"MA{int(long_window)}"])
+    elif strategy_id in MODELS:
+        extra = {**MODELS[strategy_id]["lines"], **MODELS[strategy_id]["details"],
+                 "atr": "ATR14", "trail": "跟踪退出线", "event": "触发原因"}
+        columns.extend(extra.keys())
+        labels.extend(extra.values())
     else:
         columns.extend(["breakout_high", "volume_ma", "volume_ratio", "exit_ma"])
         labels.extend(

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
@@ -15,12 +16,16 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from market_data import fetch_a_share_history, fetch_realtime_daily_bar
-from quant_core import run_ma_crossover, run_volume_breakout
+from quant_core import (
+    explain_research_signal, run_ma_crossover, run_research_strategy, run_volume_breakout,
+)
+from research_models import MODELS
 from watchlist_store import DATABASE_PATH, list_watchlist
 
 
 APP_URL = "https://9s5ky5xuwk4ohrjj5sdk8t.streamlit.app"
 STRATEGY_NAMES = {"ma_crossover": "双均线趋势", "volume_breakout": "放量突破"}
+STRATEGY_NAMES.update({key: model["name"] for key, model in MODELS.items()})
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 ACTION_CHANGES = {"策略买入信号", "策略卖出信号"}
@@ -80,6 +85,13 @@ def evaluate_entry(entry: dict[str, Any], prices: pd.DataFrame) -> SignalResult:
             )
         else:
             reason = "未出现新的突破或退出条件。"
+    elif entry["strategy_id"] in MODELS:
+        result, _, _ = run_research_strategy(
+            prices, entry["strategy_id"], stop_atr=float(entry.get("stop_atr", 3)),
+            fee_bps=float(entry["fee_bps"]),
+        )
+        current_signal = int(result["signal"].iloc[-1])
+        reason = explain_research_signal(entry["strategy_id"], result)
     else:
         raise ValueError("不支持的策略")
 
@@ -117,6 +129,10 @@ def run_once(
     """
     today = run_date or datetime.now(SHANGHAI).date()
     start = today - timedelta(days=550)
+    # Each strategy on a symbol should see the same quotes in this report.
+    # The two caches disappear after run_once and never span trading sessions.
+    fetcher = lru_cache(maxsize=32)(fetcher)
+    realtime_fetcher = lru_cache(maxsize=32)(realtime_fetcher)
     results: list[SignalResult] = []
     for entry in list_watchlist(database_path, enabled_only=True):
         latest_date: date | None = None
@@ -301,7 +317,7 @@ def format_report(results: list[SignalResult], *, run_date: date | None = None) 
 
     def changes(group: list[SignalResult]) -> str:
         return "；".join(
-            f"{r.name or r.symbol}（{r.symbol}）{r.action}"
+            f"{r.name or r.symbol}（{r.symbol}）{r.action}〔{STRATEGY_NAMES[r.strategy_id]}〕"
             for r in group if r.action in ACTION_CHANGES
         )
 

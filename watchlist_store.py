@@ -12,9 +12,11 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from research_models import MODELS
+
 
 DATABASE_PATH = Path(__file__).resolve().parent / ".data" / "watchlist.db"
-STRATEGY_IDS = {"ma_crossover", "volume_breakout"}
+STRATEGY_IDS = {"ma_crossover", "volume_breakout", *MODELS}
 INSTRUMENT_TYPES = {"stock", "etf"}
 
 DEFAULT_PARAMETERS = {
@@ -26,6 +28,7 @@ DEFAULT_PARAMETERS = {
     "volume_multiple": 1.5,
     "exit_window": 10,
     "fee_bps": 3.0,
+    "stop_atr": 3.0,
 }
 
 # These are intentionally versioned defaults so the local app and the public
@@ -91,6 +94,10 @@ def initialise_watchlist(database_path: Path | str | None = None) -> None:
             row["name"]
             for row in connection.execute("PRAGMA table_info(watchlist_entries)").fetchall()
         }
+        if "stop_atr" not in columns:
+            connection.execute(
+                "ALTER TABLE watchlist_entries ADD COLUMN stop_atr REAL NOT NULL DEFAULT 3.0"
+            )
         if "instrument_type" not in columns:
             connection.execute(
                 "ALTER TABLE watchlist_entries "
@@ -115,11 +122,11 @@ def initialise_watchlist(database_path: Path | str | None = None) -> None:
                     INSERT INTO watchlist_entries (
                         symbol, name, instrument_type, strategy_id, enabled, adjust, short_window,
                         long_window, breakout_window, volume_window, volume_multiple,
-                        exit_window, fee_bps, created_at, updated_at
+                        exit_window, stop_atr, fee_bps, created_at, updated_at
                     ) VALUES (
                         :symbol, :name, :instrument_type, 'ma_crossover', 1, :adjust,
                         :short_window, :long_window, :breakout_window, :volume_window,
-                        :volume_multiple, :exit_window, :fee_bps, :created_at, :updated_at
+                        :volume_multiple, :exit_window, :stop_atr, :fee_bps, :created_at, :updated_at
                     )
                     """,
                     {**DEFAULT_PARAMETERS, **default_entry, "created_at": now, "updated_at": now},
@@ -154,11 +161,11 @@ def save_watchlist_entry(
                 INSERT INTO watchlist_entries (
                     symbol, name, instrument_type, strategy_id, enabled, adjust, short_window,
                     long_window, breakout_window, volume_window, volume_multiple,
-                    exit_window, fee_bps, created_at, updated_at
+                    exit_window, stop_atr, fee_bps, created_at, updated_at
                 ) VALUES (
                     :symbol, :name, :instrument_type, :strategy_id, :enabled, :adjust, :short_window,
                     :long_window, :breakout_window, :volume_window, :volume_multiple,
-                    :exit_window, :fee_bps, :created_at, :updated_at
+                    :exit_window, :stop_atr, :fee_bps, :created_at, :updated_at
                 )
                 """,
                 {**values, "created_at": now, "updated_at": now},
@@ -172,7 +179,7 @@ def save_watchlist_entry(
                 enabled = :enabled, adjust = :adjust, short_window = :short_window,
                 long_window = :long_window, breakout_window = :breakout_window,
                 volume_window = :volume_window, volume_multiple = :volume_multiple,
-                exit_window = :exit_window, fee_bps = :fee_bps, updated_at = :updated_at
+                exit_window = :exit_window, stop_atr = :stop_atr, fee_bps = :fee_bps, updated_at = :updated_at
             WHERE id = :id
             """,
             {**values, "id": int(entry_id), "updated_at": now},
@@ -193,7 +200,7 @@ def export_watchlist(database_path: Path | str | None = None) -> list[dict[str, 
     columns = (
         "symbol", "name", "instrument_type", "strategy_id", "enabled", "adjust",
         "short_window", "long_window", "breakout_window", "volume_window",
-        "volume_multiple", "exit_window", "fee_bps", "created_at", "updated_at",
+        "volume_multiple", "exit_window", "stop_atr", "fee_bps", "created_at", "updated_at",
     )
     return [{key: entry[key] for key in columns} for entry in list_watchlist(database_path)]
 
@@ -220,11 +227,11 @@ def replace_watchlist(
                 INSERT INTO watchlist_entries (
                     symbol, name, instrument_type, strategy_id, enabled, adjust, short_window,
                     long_window, breakout_window, volume_window, volume_multiple,
-                    exit_window, fee_bps, created_at, updated_at
+                    exit_window, stop_atr, fee_bps, created_at, updated_at
                 ) VALUES (
                     :symbol, :name, :instrument_type, :strategy_id, :enabled, :adjust, :short_window,
                     :long_window, :breakout_window, :volume_window, :volume_multiple,
-                    :exit_window, :fee_bps, :created_at, :updated_at
+                    :exit_window, :stop_atr, :fee_bps, :created_at, :updated_at
                 )
                 """,
                 {
@@ -285,12 +292,15 @@ def _validated_entry(entry: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("放量突破的三个窗口均至少为 2 日")
     if values["volume_multiple"] <= 0:
         raise ValueError("放量倍数必须大于 0")
+    values["stop_atr"] = float(values["stop_atr"])
+    if not 0.5 <= values["stop_atr"] <= 10:
+        raise ValueError("跟踪退出倍数须在 0.5 至 10 之间")
     if values["fee_bps"] < 0:
         raise ValueError("单边费用不能为负数")
     return {key: values[key] for key in (
         "symbol", "name", "instrument_type", "strategy_id", "enabled", "adjust", "short_window",
         "long_window", "breakout_window", "volume_window", "volume_multiple",
-        "exit_window", "fee_bps",
+        "exit_window", "stop_atr", "fee_bps",
     )}
 
 

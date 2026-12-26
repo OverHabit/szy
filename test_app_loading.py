@@ -25,7 +25,7 @@ def test_initial_pages_are_lightweight_and_backtest_still_runs(tmp_path):
         sys.meta_path.insert(0, blocker)
         app = AppTest.from_file('app.py').run()
         assert not app.exception
-        assert any('2026.12.26.1' in item.value for item in app.caption)
+        assert any('2026.12.26.2' in item.value for item in app.caption)
         app.radio[0].set_value('自选信号').run()
         assert not app.exception
         target = next(item for item in app.expander if '001283' in item.label)
@@ -48,7 +48,7 @@ def test_initial_pages_are_lightweight_and_backtest_still_runs(tmp_path):
             'close': [101 + i for i in range(100)],
             'volume': [1000] * 100,
         })
-        market.fetch_a_share_history = lambda *args: prices.copy()
+        market.fetch_a_share_history = lambda *args, **kwargs: prices.copy()
         sys.modules['market_data'] = market
         next(button for button in app.button if button.label == '运行回测').click().run()
         assert not app.exception

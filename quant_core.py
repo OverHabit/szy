@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from research_models import MODELS
+
 
 REQUIRED_COLUMNS = {"date", "open", "high", "low", "close", "volume"}
 
@@ -85,6 +87,146 @@ def run_volume_breakout(
         result["entry_signal"], result["exit_signal"]
     )
     return _run_signal_backtest(result, fee_bps)
+
+
+def run_research_strategy(
+    price_data: pd.DataFrame, strategy_id: str, *, stop_atr: float = 3.0, fee_bps: float = 3.0,
+) -> tuple[pd.DataFrame, BacktestMetrics, pd.DataFrame]:
+    """Evaluate one OHLC model at the close and fill only at the next open."""
+    if strategy_id not in MODELS:
+        raise ValueError("未知研究策略")
+    if not np.isfinite(stop_atr) or not 0.5 <= stop_atr <= 10:
+        raise ValueError("跟踪退出倍数须在 0.5 至 10 之间")
+    data = _prepare_price_data(price_data)
+    warmup = {"regression_momentum": 120, "band_recovery": 140, "squeeze_breakout": 85}[strategy_id]
+    if len(data) < warmup + 1:
+        raise ValueError(f"请扩大日期范围，至少需要 {warmup + 1} 根日线（含 {warmup} 根指标预热）")
+    for col in ("high", "low"):
+        data[col] = pd.to_numeric(data[col], errors="coerce").astype(float)
+    high, low, close = data.high, data.low, data.close
+    if (not np.isfinite(data[["high", "low"]]).all().all() or (low <= 0).any()
+            or (high < np.maximum(data.open, close)).any()
+            or (low > np.minimum(data.open, close)).any()):
+        raise ValueError("最高价或最低价异常，无法计算真实波幅")
+    prev = close.shift()
+    tr = pd.concat([high - low, (high - prev).abs(), (low - prev).abs()], axis=1).max(axis=1)
+    data["atr"] = tr.rolling(14).mean()
+    if strategy_id == "regression_momentum":
+        _regression_rules(data)
+    elif strategy_id == "band_recovery":
+        _recovery_rules(data)
+    else:
+        _squeeze_rules(data)
+
+    # At the close we know today's opening fill, but nothing about tomorrow.
+    holding = False
+    age = 0
+    trail = np.nan
+    earliest_entry = 0
+    states = []
+    for row in data.itertuples():
+        line = np.nan
+        event = ""
+        if row.Index < warmup - 1:
+            event = "指标预热"
+        elif holding:
+            age += 1
+            line = max(trail, row.close - stop_atr * row.atr)
+            trail = line
+            if row.close <= line:
+                event = "收盘触及跟踪退出线"
+                if strategy_id == "regression_momentum":
+                    earliest_entry = row.Index + 6
+            elif row.exit_reason:
+                event = row.exit_reason
+            elif strategy_id == "band_recovery" and age >= 10:
+                event = "持满 10 根日线"
+            if event:
+                holding = False
+        elif row.Index < earliest_entry:
+            event = "跟踪退出后冷静期"
+        elif row.entry_signal and row.atr > 0:
+            event = "入场条件成立"
+            age = 0
+            holding = True
+            # Activate the initial line at the next opening fill.
+            trail = row.close - stop_atr * row.atr
+        states.append((int(holding), line, event))
+    data[["signal", "trail", "event"]] = pd.DataFrame(states, index=data.index)
+    data["exit_signal"] = data.signal.diff().eq(-1)
+    data.attrs["warmup"] = warmup
+    return _run_signal_backtest(data, fee_bps)
+
+
+def _regression_rules(data: pd.DataFrame) -> None:
+    close = data.close
+    data["trend"] = close.rolling(120).mean()
+    x = np.arange(60) - 29.5
+    windows = np.lib.stride_tricks.sliding_window_view(np.log(close.to_numpy()), 60)
+    mean = windows.mean(axis=1)
+    centered = windows - mean[:, None]
+    covariance = centered @ x
+    slope = covariance / (x @ x)
+    variance = np.square(centered).sum(axis=1)
+    r2 = np.divide(slope * covariance, variance, out=np.zeros_like(slope), where=variance > 1e-18)
+    data["slope_pct"] = np.r_[np.full(59, np.nan), 100 * slope]
+    data["r2"] = np.r_[np.full(59, np.nan), r2.clip(0, 1)]
+    data["fit"] = np.r_[np.full(59, np.nan), np.exp(mean + 29.5 * slope)]
+    data["entry_signal"] = (data.slope_pct > 0) & (data.r2 >= 0.55) & (close > data.trend)
+    data["exit_reason"] = np.select(
+        [data.slope_pct <= 0, data.r2 < 0.25, close < data.trend],
+        ["回归斜率转为非正", "拟合优度降至 0.25 以下", "跌破 120 日线"], default="",
+    )
+
+
+def _recovery_rules(data: pd.DataFrame) -> None:
+    close = data.close
+    data["trend"] = close.rolling(120).mean()
+    data["rising"] = data.trend > data.trend.shift(20)
+    data["middle"] = close.rolling(20).mean()
+    std = close.rolling(20).std(ddof=0)
+    data["lower"] = data.middle - 2 * std
+    data["z"] = (close - data.middle) / std.replace(0, np.nan)
+    data["entry_signal"] = (
+        data.rising & (close > data.trend) & (close.shift() < data.lower.shift())
+        & (close >= data.lower) & (close < data.middle)
+    )
+    data["exit_reason"] = np.select(
+        [close < data.trend, close >= data.middle], ["跌破 120 日线", "回到布林中轨"], default="",
+    )
+
+
+def _squeeze_rules(data: pd.DataFrame) -> None:
+    close = data.close
+    band = close.rolling(20)
+    data["width"] = 4 * band.std(ddof=0) / band.mean()
+    threshold = data.width.shift().rolling(60).quantile(0.25)
+    compressed = data.width <= threshold
+    data["compressed"] = compressed.shift(1).rolling(5).max().eq(1)
+    data["ceiling"] = data.high.shift().rolling(20).max()
+    data["floor"] = data.low.shift().rolling(10).min()
+    data["strength"] = (close - data.low) / (data.high - data.low).replace(0, np.nan)
+    data["entry_signal"] = (
+        data.compressed & (data.width > data.width.shift())
+        & (close > data.ceiling) & (data.strength >= 0.7)
+    )
+    data["exit_reason"] = np.where(close < data.floor, "跌破前 10 日最低价", "")
+
+
+def explain_research_signal(strategy_id: str, data: pd.DataFrame) -> str:
+    row = data.iloc[-1]
+    if strategy_id == "regression_momentum":
+        detail = f"日对数斜率 {row.slope_pct:+.3f}%，R² {row.r2:.2f}，120 日线 {row.trend:.3f}"
+    elif strategy_id == "band_recovery":
+        trend = "上行" if row.rising else "未上行"
+        detail = f"120 日线{trend}，下轨 {row.lower:.3f}，中轨 {row.middle:.3f}"
+    else:
+        squeeze = "有" if row.compressed else "无"
+        strength = f"{row.strength:.0%}" if pd.notna(row.strength) else "无振幅"
+        detail = f"前 5 日{squeeze}收缩，突破线 {row.ceiling:.3f}，收盘位置 {strength}"
+    event = row.event or ("继续持有" if row.signal else "未满足入场条件")
+    line = f"，跟踪退出线 {row.trail:.3f}" if pd.notna(row.trail) else ""
+    return f"{event}。{detail}{line}。"
 
 
 def _prepare_price_data(price_data: pd.DataFrame) -> pd.DataFrame:
