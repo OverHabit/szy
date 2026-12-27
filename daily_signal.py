@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 from zoneinfo import ZoneInfo
@@ -15,12 +16,16 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from market_data import fetch_a_share_history, fetch_realtime_daily_bar
-from quant_core import run_ma_crossover, run_volume_breakout
+from quant_core import (
+    explain_research_signal, run_ma_crossover, run_research_strategy, run_volume_breakout,
+)
+from research_models import MODELS
 from watchlist_store import DATABASE_PATH, list_watchlist
 
 
 APP_URL = "https://9s5ky5xuwk4ohrjj5sdk8t.streamlit.app"
 STRATEGY_NAMES = {"ma_crossover": "双均线趋势", "volume_breakout": "放量突破"}
+STRATEGY_NAMES.update({key: model["name"] for key, model in MODELS.items()})
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 
 ACTION_CHANGES = {"策略买入信号", "策略卖出信号"}
@@ -80,6 +85,13 @@ def evaluate_entry(entry: dict[str, Any], prices: pd.DataFrame) -> SignalResult:
             )
         else:
             reason = "未出现新的突破或退出条件。"
+    elif entry["strategy_id"] in MODELS:
+        result, _, _ = run_research_strategy(
+            prices, entry["strategy_id"], stop_atr=float(entry.get("stop_atr", 3)),
+            fee_bps=float(entry["fee_bps"]),
+        )
+        current_signal = int(result["signal"].iloc[-1])
+        reason = explain_research_signal(entry["strategy_id"], result)
     else:
         raise ValueError("不支持的策略")
 
@@ -117,6 +129,10 @@ def run_once(
     """
     today = run_date or datetime.now(SHANGHAI).date()
     start = today - timedelta(days=550)
+    # Each strategy on a symbol should see the same quotes in this report.
+    # The two caches disappear after run_once and never span trading sessions.
+    fetcher = lru_cache(maxsize=32)(fetcher)
+    realtime_fetcher = lru_cache(maxsize=32)(realtime_fetcher)
     results: list[SignalResult] = []
     for entry in list_watchlist(database_path, enabled_only=True):
         latest_date: date | None = None
@@ -157,7 +173,7 @@ def run_once(
                 )
             except Exception as realtime_error:
                 evaluated = evaluate_entry(entry, prices)
-                status = "上一交易日" if latest_date < today else "缓存数据"
+                status = "旧日线" if latest_date < today else "缓存数据"
                 suffix = (
                     f"正式当日日线和实时行情均未可用，按 {latest_date:%Y-%m-%d} 日线计算。"
                     if latest_date < today
@@ -167,9 +183,10 @@ def run_once(
                     replace(
                         evaluated,
                         status=status,
+                        action="待确认",
                         source=source,
                         data_date=latest_date,
-                        reason=f"{evaluated.reason} {suffix} 实时行情错误：{type(realtime_error).__name__}。",
+                        reason=f"{suffix} 该日结果为{evaluated.action}，仅供核对。{evaluated.reason} 实时行情错误：{type(realtime_error).__name__}。",
                     )
                 )
         except Exception as exc:
@@ -180,7 +197,7 @@ def run_once(
                     strategy_id=str(entry["strategy_id"]),
                     action="数据尚未更新",
                     close=None,
-                    reason=f"正式日线尚未可用，分钟线临时日线也无法确认：{exc}",
+                    reason=f"正式日线尚未可用，实时预估也无法确认：{exc}",
                     status="等待数据",
                     data_date=latest_date,
                     source=source,
@@ -231,26 +248,40 @@ def _with_realtime_bar(
     return pd.concat([base, provisional], ignore_index=True), source
 
 
-def load_trade_calendar() -> set[date] | None:
-    """Return the exchange trading calendar, or None when it cannot be fetched."""
-    if CALENDAR_CACHE.exists():
-        try:
-            frame = pd.read_csv(CALENDAR_CACHE)
-            return _calendar_from(frame["trade_date"])
-        except Exception:
-            pass
+def _covers(days: set[date], day: date) -> bool:
+    return bool(days) and min(days) <= day <= max(days)
+
+
+def load_trade_calendar(day: date | None = None) -> set[date] | None:
+    """Refresh when out of range or a week old. Never infer a holiday beyond coverage."""
+    now = datetime.now(SHANGHAI)
+    day = day or now.date()
+    cached: set[date] = set()
+    try:
+        cached = _calendar_from(pd.read_csv(CALENDAR_CACHE)["trade_date"])
+        modified = datetime.fromtimestamp(CALENDAR_CACHE.stat().st_mtime, SHANGHAI)
+        # Filesystem timestamps can round slightly ahead of the process clock.
+        age = datetime.now(SHANGHAI) - modified
+        if _covers(cached, day) and -timedelta(minutes=1) <= age < timedelta(days=7):
+            return cached
+    except (OSError, ValueError, KeyError):
+        pass
+
     try:
         import akshare as ak
 
         frame = ak.tool_trade_date_hist_sina()
+        fresh = _calendar_from(frame["trade_date"])
     except Exception:
-        return None
+        fresh = set()
+    if not _covers(fresh, day):
+        return cached if _covers(cached, day) else None
     try:
         CALENDAR_CACHE.parent.mkdir(parents=True, exist_ok=True)
         frame.to_csv(CALENDAR_CACHE, index=False)
     except OSError:
         pass
-    return _calendar_from(frame["trade_date"])
+    return fresh
 
 
 def _calendar_from(values: Iterable[Any]) -> set[date]:
@@ -263,64 +294,81 @@ def _calendar_from(values: Iterable[Any]) -> set[date]:
     return days
 
 
-def is_trading_day(day: date) -> bool:
-    """Treat Monday to Friday as a trading day when the calendar is unavailable."""
-    calendar = load_trade_calendar()
+def _session_status(day: date) -> tuple[bool, bool]:
+    """Return (run report, used weekday fallback)."""
+    calendar = load_trade_calendar(day)
     if calendar is None:
-        return day.weekday() < 5
-    return day in calendar
+        return day.weekday() < 5, True
+    return day in calendar, False
 
 
-def format_report(results: list[SignalResult]) -> str:
-    timestamp = datetime.now(SHANGHAI).strftime("%Y-%m-%d %H:%M")
-    lines = ["A股收盘策略信号", f"运行时间：{timestamp}", ""]
-    changed = [result for result in results if result.action in ACTION_CHANGES]
-    if changed:
-        summary = "；".join(
-            f"{result.name or result.symbol}（{result.symbol}）{result.action}"
-            for result in changed
+def is_trading_day(day: date) -> bool:
+    return _session_status(day)[0]
+
+
+def format_report(results: list[SignalResult], *, run_date: date | None = None) -> str:
+    now = datetime.now(SHANGHAI)
+    today = run_date or now.date()
+    lines = ["A股收盘策略信号", f"信号日期：{today:%Y-%m-%d}", f"运行时间：{now:%Y-%m-%d %H:%M}", ""]
+    confirmed = [r for r in results if r.status == "成功" and r.data_date == today]
+    provisional = [r for r in results if r.status == "预估" and r.data_date == today]
+    failed = sum(r.status == "等待数据" for r in results)
+    delayed = len(results) - len(confirmed) - len(provisional) - failed
+
+    def changes(group: list[SignalResult]) -> str:
+        return "；".join(
+            f"{r.name or r.symbol}（{r.symbol}）{r.action}〔{STRATEGY_NAMES[r.strategy_id]}〕"
+            for r in group if r.action in ACTION_CHANGES
         )
-        lines.extend([f"今日信号变化：{summary}", ""])
-    elif results:
-        failed = sum(result.status == "等待数据" for result in results)
-        summary = "今日信号变化：无买入或卖出。"
+
+    if results:
+        summary = changes(confirmed)
+        if not confirmed:
+            summary = "暂无当日正式数据，无法确认。"
+        elif not summary:
+            summary = "无买入或卖出。" if len(confirmed) == len(results) else "已确认的标的无买入或卖出。"
+        lines.append(f"今日信号变化：{summary}")
+        lines.append(f"正式日线已确认 {len(confirmed)}/{len(results)} 项。")
+        if provisional:
+            lines.append(
+                f"预估变化（待确认）：{changes(provisional) or '无买入或卖出。'}"
+            )
+            lines.append(
+                f"数据口径：{len(provisional)}/{len(results)} 个标的当日正式日线未更新，"
+                "按实时收盘价预估，已在下方逐条标注。"
+            )
+        if delayed:
+            lines.append(f"另有 {delayed} 项仅有旧日线、缓存或日期不符，未计入今日变化。")
         if failed:
-            summary += f"另有 {failed} 项数据异常，请查看明细。"
-        lines.extend([summary, ""])
-    provisional = [result for result in results if result.status == "预估"]
-    delayed = [
-        result for result in results if result.status in {"上一交易日", "缓存数据"}
-    ]
-    if provisional:
-        lines.append(
-            f"数据口径：{len(provisional)}/{len(results)} 个标的当日正式日线未更新，"
-            "按实时收盘价预估，已在下方逐条标注。"
-        )
-    if delayed:
-        lines.append(
-            f"数据口径：{len(delayed)}/{len(results)} 个标的当日日线与实时行情均未更新，"
-            "按上一交易日日线计算，已在下方逐条标注。"
-        )
-    if provisional or delayed:
+            lines.append(f"另有 {failed} 项数据异常，请查看明细。")
         lines.append("")
-    if not results:
+    else:
         lines.append("当前没有启用的自选配置。请先在本机网页的“自选信号”页面添加。")
+
     for result in results:
         name = result.name or result.symbol
+        if result.status == "等待数据":
+            signal = "等待数据"
+        elif result.data_date != today or result.status not in {"成功", "预估"}:
+            signal = "待确认（未计入今日变化）"
+        elif result.status == "预估":
+            signal = f"{result.action}（预估，待确认）"
+        else:
+            signal = result.action
         lines.extend(
             [
                 f"{name}（{result.symbol}）· {STRATEGY_NAMES[result.strategy_id]}",
-                f"信号：{result.action}",
+                f"信号：{signal}",
             ]
         )
         if result.data_date:
             lines.append(f"数据日期：{result.data_date:%Y-%m-%d} · 数据源：{result.source}")
         if result.realtime_at:
             lines.append(f"实时价格时刻：{result.realtime_at:%Y-%m-%d %H:%M:%S}")
-        if result.status == "预估":
+        if result.status == "预估" and result.data_date == today:
             lines.append("数据口径：15:00 后实时收盘行情预估，待正式日线确认。")
-        elif result.status == "上一交易日":
-            lines.append("数据口径：正式当日日线尚未更新，按上一交易日日线计算。")
+        elif result.status in {"上一交易日", "旧日线"}:
+            lines.append("数据口径：正式当日日线尚未更新，仅展示历史结果。")
         elif result.status == "缓存数据":
             lines.append("数据口径：本次未取得新的正式日线，按本地缓存日线计算。")
         if result.close is not None:
@@ -356,13 +404,16 @@ def _sync_watchlist() -> None:
 
 def main() -> None:
     today = datetime.now(SHANGHAI).date()
-    if not is_trading_day(today):
+    should_run, fallback = _session_status(today)
+    if fallback:
+        print("交易日历未覆盖今天，暂按周一至周五判断，请核对节假日安排。")
+    if not should_run:
         print(f"A股收盘策略信号\n运行时间：{datetime.now(SHANGHAI):%Y-%m-%d %H:%M}\n")
         print(f"今日（{today:%Y-%m-%d}）为非交易日，未生成信号。")
         raise SystemExit(EXIT_SKIP)
 
     _sync_watchlist()
-    print(format_report(run_once(run_date=today)))
+    print(format_report(run_once(run_date=today), run_date=today))
 
 
 if __name__ == "__main__":

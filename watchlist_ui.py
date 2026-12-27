@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 import pandas as pd
 import streamlit as st
 
+from research_models import ATR_HELP, MODELS
 from watchlist_store import (
     DEFAULT_PARAMETERS,
     delete_watchlist_entry,
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 STRATEGIES = {
     "ma_crossover": "双均线趋势",
     "volume_breakout": "放量突破",
+    **{key: info["name"] for key, info in MODELS.items()},
 }
 
 SYNC_MIN_INTERVAL = 60  # 秒；同一标签页内的重复 rerun 不打 GitHub API
@@ -157,6 +159,14 @@ def _signal_results_frame(results: list[SignalResult]) -> pd.DataFrame:
 
 
 def _entry_form(form_key: str, entry: dict[str, Any]) -> None:
+    strategy_id = st.selectbox(
+        "策略", key=f"strategy_{form_key}", options=list(STRATEGIES),
+        format_func=lambda key: STRATEGIES[key],
+        index=list(STRATEGIES).index(entry.get("strategy_id", "ma_crossover")),
+        help="一只股票可分别添加多个策略，形成多条独立的信号配置。",
+    )
+    if strategy_id in MODELS:
+        st.markdown(MODELS[strategy_id]["description"])
     with st.form(f"watchlist_entry_{form_key}"):
         left, right = st.columns(2)
         symbol = left.text_input(
@@ -175,12 +185,6 @@ def _entry_form(form_key: str, entry: dict[str, Any]) -> None:
             help="ETF 会使用专用 ETF 日线接口；普通股票使用 A 股行情接口。",
         )
         enabled = st.checkbox("启用此项配置", value=bool(entry.get("enabled", True)))
-        strategy_id = st.selectbox(
-            "策略", options=list(STRATEGIES),
-            format_func=lambda key: STRATEGIES[key],
-            index=list(STRATEGIES).index(entry.get("strategy_id", "ma_crossover")),
-            help="一只股票可分别添加多个策略，形成多条独立的信号配置。",
-        )
         adjust_label = st.selectbox(
             "价格处理", ["前复权", "不复权", "后复权"],
             index={"qfq": 0, "": 1, "hfq": 2}.get(str(entry.get("adjust", "qfq")), 0),
@@ -235,6 +239,11 @@ def _entry_form(form_key: str, entry: dict[str, Any]) -> None:
 
 
 def _parameter_inputs(strategy_id: str, entry: dict[str, Any], form_key: str) -> dict[str, Any]:
+    if strategy_id in MODELS:
+        return {"stop_atr": st.number_input(
+            "跟踪退出倍数（ATR）", min_value=0.5, max_value=10.0, step=0.5,
+            value=float(entry.get("stop_atr", 3.0)), key=f"stop_atr_{form_key}", help=ATR_HELP,
+        )}
     if strategy_id == "ma_crossover":
         first, second = st.columns(2)
         return {

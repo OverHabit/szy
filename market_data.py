@@ -373,7 +373,10 @@ def _fetch_etf_history_tencent(
     the essential date/OHLCV rows are present.  The strategy engine only needs
     those six fields, so parse them directly and leave optional fields aside.
     """
-    market_symbol = _etf_market_symbol(symbol)
+    return _tencent_bars(_etf_market_symbol(symbol), start_date, end_date, adjust)
+
+
+def _tencent_bars(market_symbol, start_date, end_date, adjust, *, strict=False):
     records: list[list[object]] = []
     for year in range(start_date.year, end_date.year + 1):
         response = requests.get(
@@ -390,9 +393,19 @@ def _fetch_etf_history_tencent(
         payload_start = raw.find("={")
         if payload_start < 0:
             raise ValueError("腾讯证券未返回可解析的 K 线数据")
-        decoded = demjson.decode(raw[payload_start + 1 :])
+        if strict:
+            import json
+
+            decoded = json.loads(raw[payload_start + 1 :].rstrip(";\r\n "))
+        else:
+            decoded = demjson.decode(raw[payload_start + 1 :])
         data = decoded["data"][market_symbol]
-        rows = data.get("qfqday") or data.get("hfqday") or data.get("day")
+        if strict:
+            rows = data.get(adjust + "day")
+            if not rows and data.get("day"):
+                raise ValueError("未提供后复权价格")
+        else:
+            rows = data.get("qfqday") or data.get("hfqday") or data.get("day")
         if not rows:
             continue
         records.extend(rows)
@@ -401,7 +414,7 @@ def _fetch_etf_history_tencent(
         return pd.DataFrame(columns=["date", "open", "close", "high", "low", "volume"])
     frame = pd.DataFrame(records)
     if frame.shape[1] < 6:
-        raise ValueError("腾讯证券 ETF K 线缺少 OHLCV 字段")
+        raise ValueError("腾讯证券 K 线缺少 OHLCV 字段")
     frame = frame.iloc[:, :6].copy()
     frame.columns = ["date", "open", "close", "high", "low", "volume"]
     return frame
@@ -609,3 +622,59 @@ def _filter_history(
     start = pd.Timestamp(start_date)
     end = pd.Timestamp(end_date)
     return data.loc[data["date"].between(start, end)].reset_index(drop=True)
+
+
+def read_selection_files(price_file, report_file):
+    """Read the two local CSVs without dropping zeroes from security codes."""
+    text_fields = {"symbol": str, "sector": str, "accession_number": str}
+    return tuple(
+        pd.read_csv(
+            f,
+            dtype=text_fields,
+            encoding="utf-8-sig",
+            keep_default_na=False,
+            na_values=[""],
+        )
+        for f in (price_file, report_file)
+    )
+
+
+def fetch_replay_prices(symbol: str, start: date, end: date, *, benchmark=False):
+    """Fresh post-adjusted quotes from a single provider, with no on-disk cache."""
+    market = (_etf_market_symbol if benchmark else _market_symbol)(symbol)
+    fallback = _fetch_etf_history_eastmoney if benchmark else _fetch_history_eastmoney
+    failures = []
+    for source, load in (
+        ("腾讯证券", lambda: _tencent_bars(market, start, end, "hfq", strict=True)),
+        ("东方财富", lambda: fallback(symbol, start, end, "hfq")),
+    ):
+        try:
+            x = _filter_history(_normalise_history(load()), start, end)
+            x = x[x.volume > 0].copy()
+            if x.empty or (end - x.date.max().date()).days > 14:
+                raise ValueError("缺少区间末行情")
+            if benchmark and (
+                (x.date.min().date() - start).days > 14
+                or x.date.diff().dt.days.max() > 15
+            ):
+                raise ValueError("基准行情有长时间断档")
+            if (x[["open", "close"]] <= 0).any().any():
+                raise ValueError("存在无效价格")
+            x = x[["date", "open", "close"]].assign(
+                symbol=symbol,
+                sector="ETF" if benchmark else "未分行业",
+                price_source=source,
+            )
+            return x
+        except (
+            requests.RequestException,
+            ValueError,
+            TypeError,
+            LookupError,
+            AttributeError,
+            OSError,
+        ) as exc:
+            failures.append(f"{source} {type(exc).__name__}")
+    raise ValueError(
+        f"{symbol} 后复权行情不可用（{'、'.join(failures)}），请核对代码和日期后重试。"
+    )

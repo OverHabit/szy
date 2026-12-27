@@ -1,162 +1,45 @@
-# 跨设备开发配置
+# 本地运行、跨设备与自选设置
 
-本文用于在 Windows 和 Mac 之间同步项目，并让 Codex 在每台电脑上能够修改代码、
-使用 Git 和上传 GitHub。文档只记录配置方法，不包含任何真实 Token。
+## 三种环境
 
-## 权限结构
+| 环境 | 启动方式 | 数据范围 |
+| --- | --- | --- |
+| 本次验收包 | 解压后运行 review.bat 或 bash review.sh | 在 app 中建立 .venv，关闭跨端同步，单独运行 |
+| 本地 Git 仓库 | Mac 在仓库根目录运行 sh start_mac.sh | 本地目录包含自己的代码版本、自选清单与缓存 |
+| 在线网页 | 由实际部署分支与服务设置决定 | 与本地版本可能不同，不能用线上结果代替本批验收 |
 
-本项目使用两套相互独立的权限：
+本地包的 [启动与验收步骤](README.md) 同时提供 Windows 与 macOS 命令。侧栏应显示 2026.12.27.2。误打开旧页面时，先关掉旧服务，再运行新包。不要把解压目录直接覆盖到日常环境。
 
-- 本地 Codex 权限：控制 Codex 能否修改项目文件和项目内的 `.git`。
-- GitHub Token 权限：控制 Codex 能否读取、提交或创建 GitHub 仓库。
+## 自选数据与报告
 
-`.git` 是每个本地仓库的隐藏目录，保存提交、分支、暂存区和远端状态。允许写入
-`.git` 不等于开放整台电脑，也不自动授予 GitHub 账号权限。
+- 自选配置保存在项目目录的 `.data/watchlist.db`。默认清单仅在首次创建时初始化。移动个人配置前，先关闭服务并备份自己的数据库。验收新版本无需迁移自选。
+- 自选页面可启用、停用、修改或删除项目。点击「立即运行已启用自选」会刷新信号。普通日线不足时，收盘报告可能显示「预估」「旧日线」或数据异常，需要等正式数据复核。交易日历不可用时会提示按工作日回退，节假日可能误判。
+- 在具备 Bash 和 .venv/bin/python 的环境下执行 `bash run_daily_signal.sh`。结果写到 `.data/reports/日期.txt`。退出码 0 表示生成，10 表示非交易日跳过，其他值表示失败。脚本不会自行发邮件。
+- WorkBuddy 可以单独配置为在本机运行脚本、读取结果并发送邮件。验收包没有启用该任务。是否触发、是否投递必须在实际客户端核对。
 
-## 首次获取项目
+## 自选同步可选
 
-### Windows
+验收无需 GitHub 凭据。手动启动时可以在 PowerShell 设置 `$env:WATCHLIST_SYNC_DISABLED="1"`，在 Bash 使用 `export WATCHLIST_SYNC_DISABLED=1`。
 
-```powershell
-git clone https://github.com/OverHabit/szy.git
-cd szy
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-python -m streamlit run app.py
-```
+已配置同步的环境使用仓库 `OverHabit/szy` 的 `watchlist-state` 分支、`watchlist.json` 文件。远端清单优先，本机仅在基于最新远端时可以提交。不同客户端版本对策略字段的支持可能不同。更新前确认配置兼容，保留本机未同步变更的备份。
 
-### Mac
+同步代码读取 `WATCHLIST_SYNC_TOKEN` 环境变量或 Streamlit secrets，兼容读取旧的本地 `.github_token`。令牌、数据库、日志与缓存均不应打包或提交。发布时该仓库为公开仓库，页面密码不能阻止他人直接读取仓库里的公开清单。公开部署前应先确认清单存放位置和访问范围。
 
-先安装 Git 和 Python。可使用 Homebrew：
+## 跨设备开发
 
-```bash
-brew install git python
-```
-
-然后克隆并启动项目：
+本次代码在 OverHabit/szy 的 master 分支。首次接手见 [Mac 启动步骤](README.md)。已有远端的工作目录可通过以下命令检查本地状态、当前分支与远端更新。
 
 ```bash
-git clone https://github.com/OverHabit/szy.git
-cd szy
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-python -m streamlit run app.py
+git status -sb
+git remote -v
+git fetch origin
+git branch -vv
 ```
 
-浏览器访问 `http://localhost:8501`。
+检查没有本机未提交改动，且当前分支跟踪正确的远端分支后，再用 `git pull --ff-only` 更新。有冲突时先保留双方变更。日常测试可运行 `python -m pytest -q`。仅在用户指定上传时推送，交付后核对远端文件和部署版本。
 
-## Codex 全局 Git 权限
+## 原在线应用
 
-每台电脑都需要单独配置。打开用户目录中的 Codex 配置：
+保留原来的 Streamlit 地址。部署配置应指向 OverHabit/szy、master、app.py。提交后先看侧栏版本，依赖变动可能需要重新构建。若版本长期不变，先在 [Streamlit 管理台](https://share.streamlit.io/) 查看应用对应的仓库、分支、入口与构建日志，确认后再考虑重启。重启会中断会话，先导出需要保留的内容。
 
-- Windows：`C:\Users\<用户名>\.codex\config.toml`
-- Mac：`~/.codex/config.toml`
-
-在配置顶部设置默认权限，并加入以下权限表：
-
-```toml
-default_permissions = "all-projects-git"
-
-[permissions.all-projects-git]
-description = "Allow Git operations in every opened project"
-
-[permissions.all-projects-git.filesystem]
-":minimal" = "read"
-
-[permissions.all-projects-git.filesystem.":workspace_roots"]
-"." = "write"
-".git" = "write"
-```
-
-这项设置的目标是：
-
-- 允许修改每个已作为 Codex 工作区打开的项目。
-- 允许更新这些项目内部的 `.git`。
-- 不向项目目录之外授予普遍写权限。
-
-保存后完全退出 Codex，再重新打开并新建任务。使用 `/status` 检查当前权限，然后
-运行 `git status` 和 `git fetch` 验证。若电脑由公司统一管理，管理员策略可能覆盖
-个人配置；此时 Git 操作仍可能要求单独批准。
-
-`.codex` 和 `.agents` 默认保持只读，用于防止智能体自行修改权限、技能或协作规则。
-确实需要修改时应单独授权。
-
-## GitHub Token
-
-当前采用 Fine-grained personal access token。为了覆盖当前和未来的个人仓库并允许
-创建仓库，配置为：
-
-- Resource owner：`OverHabit`
-- Expiration：`No expiration`
-- Repository access：`All repositories`
-- Contents：`Read and write`
-- Administration：`Read and write`
-- Metadata：`Read-only`
-
-`Administration: Read and write` 同时包含创建、重命名、改变可见性和删除仓库等管理
-能力。创建仓库以外的高风险操作必须由用户明确确认。
-
-Token 不得写入本文、聊天截图或 Git 提交。GitHub 只在生成时完整显示 Token 一次。
-如果 Token 泄露，应立即在 GitHub 设置中撤销并重新生成。
-
-### 本地保存
-
-Windows 当前使用项目根目录下的 `.github_token`，该文件已被 `.gitignore` 排除。
-Mac 可以采用相同方式：
-
-```bash
-cd szy
-touch .github_token
-chmod 600 .github_token
-```
-
-然后只将完整 Token 写入 `.github_token`，不要添加引号或说明文字。确认忽略状态：
-
-```bash
-git check-ignore -v .github_token
-```
-
-更稳妥的长期方案是使用 GitHub CLI 和系统钥匙串：
-
-```bash
-brew install gh
-gh auth login
-gh auth status
-```
-
-如果 Codex 所在沙箱无法读取系统钥匙串，再使用已被忽略并限制文件权限的
-`.github_token`。
-
-## 日常同步
-
-开始工作前：
-
-```bash
-git pull --ff-only origin master
-```
-
-完成修改后：
-
-```bash
-git status
-python -m pytest -q
-git add <本次修改的文件>
-git commit -m "描述本次变化"
-git push origin master
-```
-
-同一时间尽量只在一台电脑修改同一文件。发现远端有新提交或发生冲突时，先检查差异，
-不要用强制推送覆盖另一台电脑的工作。
-
-## Codex 操作边界
-
-Codex可以在用户要求后创建仓库、提交和推送。以下操作必须再次明确确认：
-
-- 删除仓库。
-- 强制推送或重写公开历史。
-- 改变仓库公开或私有状态。
-- 批量删除分支、标签或项目文件。
-- 扩大 Token、网络或本地文件权限。
-
+仓库代码与自选数据分开管理。Mac 启动脚本只关闭本机同步，不改变已有网页的访问权限或远端存储。避免在公开分支存放个人持仓和自选信息。
